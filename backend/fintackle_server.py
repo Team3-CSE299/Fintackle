@@ -281,13 +281,21 @@ def build_citation_map(attachments):
                     citations[key] = line.strip()[:200]
     return citations
 
+def _keyword_hit(keyword, text):
+    """Match keyword at a word start, allowing plural/-ed/-ing endings (anomaly -> anomalies)."""
+    stems = [re.escape(keyword)]
+    if keyword.endswith("y"):
+        stems.append(re.escape(keyword[:-1]) + "ies")
+    pattern = r"(?<![a-z0-9])(?:" + "|".join(stems) + r")(?:s|es|ed|ing)?(?![a-z0-9])"
+    return re.search(pattern, text) is not None
+
 def keyword_score_specialists(prompt, attachments_text):
     combined = (prompt + " " + attachments_text).lower()
     scores = {}
     for spec in SPECIALISTS:
         spec_id = spec["id"]
         keywords = SPECIALIST_KEYWORDS.get(spec_id, [])
-        matches = sum(1 for kw in keywords if kw in combined)
+        matches = sum(1 for kw in keywords if _keyword_hit(kw, combined))
         # Stronger curve so clear domain prompts reach >= 0.85 with a few matches.
         score = min(0.97, 0.2 + matches * 0.22)
         scores[spec_id] = round(score, 3)
@@ -384,7 +392,8 @@ def execute_specialist(spec, prompt, attachments_text, citations, groq_client):
     full_prompt = f"{system_prompt}\n\nUser Prompt: {prompt}\n\nAttachments Summary:\n{attachments_text if attachments_text else 'None'}\n\nCitations available:\n" + "\n".join([f"{k}: {v}" for k, v in list(citations.items())[:20]])
     
     if groq_client:
-        models_to_try = [spec["model"], GROQ_FALLBACK_MODEL]
+        # spec["model"] is a display label; only a "groq_model" field is a real Groq model id.
+        models_to_try = [m for m in (spec.get("groq_model"), GROQ_FALLBACK_MODEL) if m]
         for model in models_to_try:
             try:
                 chat = groq_client.chat.completions.create(
@@ -407,34 +416,98 @@ def execute_specialist(spec, prompt, attachments_text, citations, groq_client):
         "cost": 0.002,
     }
 
+MULTI_ROUTE_COUNT = 3          # how many specialists answer in parallel
+MULTI_ROUTE_TIMEOUT = 40       # seconds to wait for the slowest candidate
+JUDGE_MODEL = "llama-3.1-8b-instant"
+JUDGE_COST = 0.0005
+FRONTIER_COST_ESTIMATE = 0.0185  # assumed cost of one frontier-model run (same figure as the old mockApi)
+
 def judge_candidates_groq(prompt, candidates, groq_client):
+    """Blind judge: sees only letters A/B/C (no agent or model names).
+    Returns the winning candidate dict, or None if the judge could not decide."""
     if not groq_client or len(candidates) < 2:
-        return candidates[0] if candidates else None
+        return None
     shuffled = list(candidates)
     random.shuffle(shuffled)
-    candidate_texts = []
-    for i, cand in enumerate(shuffled):
-        candidate_texts.append(f"Candidate {chr(65+i)} ({cand['model']}):\n{cand['answer']}\n")
-    judge_prompt = "You are an impartial judge. Rank the following candidate answers by financial accuracy, completeness, consistency, and citation quality. The original user prompt was: \"" + prompt + "\"\n\n" + "".join(candidate_texts) + "Return the winner as just the candidate letter (A, B, or C), followed by a brief reasoning."
+    texts = [f"Candidate {chr(65 + i)}:\n{c['answer']}\n" for i, c in enumerate(shuffled)]
+    judge_prompt = (
+        "You are an impartial judge. Pick the best candidate answer for financial accuracy, "
+        "completeness, internal consistency and citation quality.\n"
+        f'The user prompt was: "{prompt}"\n\n' + "\n".join(texts) +
+        "\nReply with exactly one line in the form: Candidate X - short reason."
+    )
     try:
         chat = groq_client.chat.completions.create(
-            model="llama-3.1-8b-instant",
+            model=JUDGE_MODEL,
             messages=[{"role": "user", "content": judge_prompt}],
             temperature=0.1,
-            max_tokens=200,
+            max_tokens=120,
         )
-        result = chat.choices[0].message.content.strip()
-        winner_letter = result[0].upper() if result else "A"
-        winner_index = ord(winner_letter) - ord("A")
-        if 0 <= winner_index < len(shuffled):
-            return shuffled[winner_index]
+        text = (chat.choices[0].message.content or "").strip()
+        m = re.search(r"candidate\s+([A-Z])\b", text, re.I) or re.match(r"\s*([A-Z])\b", text)
+        if m:
+            idx = ord(m.group(1).upper()) - ord("A")
+            if 0 <= idx < len(shuffled):
+                return shuffled[idx]
     except Exception as e:
         print(f"Judge error: {e}")
-    return shuffled[0]
+    return None
+
+def _run_candidate(spec, score, prompt, attachments_text, citations):
+    t0 = time.perf_counter()
+    try:
+        r = execute_specialist(spec, prompt, attachments_text, citations, groq_client)
+    except Exception as e:
+        print(f"Candidate error for {spec['id']}: {e}")
+        r = {"model": spec["model"], "answer": f"[Fallback] {spec['name']} failed: {e}", "cost": 0.002}
+    return {
+        "agent_id": spec["id"],
+        "agent": spec["name"],
+        "model": r["model"],
+        "answer": r["answer"],
+        "cost": r["cost"],
+        "score": score,
+        "time_ms": round((time.perf_counter() - t0) * 1000),
+        "is_winner": False,
+    }
+
+def run_multi_route(scored_specs, prompt, attachments_text, citations, judge_enabled):
+    """Run the top-N specialists in parallel, then pick a winner (Judge if enabled, else best score).
+    Returns (candidates, winner, judge_used)."""
+    picks = scored_specs[:MULTI_ROUTE_COUNT]
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(picks))
+    futures = [executor.submit(_run_candidate, spec, score, prompt, attachments_text, citations)
+               for spec, score in picks]
+    done, pending = concurrent.futures.wait(futures, timeout=MULTI_ROUTE_TIMEOUT)
+    executor.shutdown(wait=False, cancel_futures=True)
+    if pending:
+        print(f"Multi-route: {len(pending)} candidate(s) timed out after {MULTI_ROUTE_TIMEOUT}s")
+    candidates = [f.result() for f in futures if f in done]  # keeps score order
+    for i, c in enumerate(candidates):
+        c["label"] = f"Candidate {chr(65 + i)}"
+    if not candidates:
+        raise RuntimeError("All parallel candidates timed out")
+
+    usable = [c for c in candidates if not c["answer"].startswith("[Fallback]")]
+    pool = usable or candidates
+    winner = pool[0]  # highest-scoring usable candidate
+    judge_used = False
+    if judge_enabled and len(pool) >= 2:
+        picked = judge_candidates_groq(prompt, pool, groq_client)
+        if picked is not None:
+            winner, judge_used = picked, True
+    winner["is_winner"] = True
+    return candidates, winner, judge_used
+
+ALLOWED_SOURCE_EXT = {".txt", ".csv", ".xlsx", ".pdf"}
 
 def get_source_excerpt(filename, location):
     if not filename:
         return {"text": "No filename provided"}
+    # Security: bare file names only (blocks ../backend/.env) and only document types.
+    filename = os.path.basename(str(filename))
+    if os.path.splitext(filename.lower())[1] not in ALLOWED_SOURCE_EXT:
+        return {"text": "File type not allowed"}
     filepath = os.path.join(BASE_DIR, "..", "sample_data", filename)
     if not os.path.isfile(filepath):
         for root, dirs, files in os.walk(os.path.join(BASE_DIR, "..")):
@@ -554,6 +627,15 @@ class FintackleHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def handle_chat(self):
+        try:
+            self._handle_chat()
+        except ValueError as e:  # includes json.JSONDecodeError
+            self._send_json({"status": "error", "error": f"Bad request: {e}"}, 400)
+        except Exception as e:
+            print(f"handle_chat error: {e}", file=sys.stderr)
+            self._send_json({"status": "error", "error": "Internal error while routing the request"}, 500)
+
+    def _handle_chat(self):
         content_length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(content_length).decode("utf-8"))
         user_prompt = body.get("prompt", "")
@@ -564,6 +646,7 @@ class FintackleHandler(BaseHTTPRequestHandler):
         threshold = float(body.get("threshold", 0.85))
         judge_enabled = bool(body.get("judgeEnabled", True))
         dry_run = bool(body.get("dry_run", False))
+        multi_route = bool(body.get("multiRoute", True))
 
         start_time = time.perf_counter()
 
@@ -620,35 +703,52 @@ class FintackleHandler(BaseHTTPRequestHandler):
                 return
 
         assigned_agent = top_spec
-        routing_reason = f"Top score: {top_score:.2f} for {top_spec['name']}" + (f" (forced)" if forced_agent_id else "")
+        routing_reason = f"Top score: {top_score:.2f} for {top_spec['name']}" + (" (forced)" if forced_agent_id else "")
 
         if conversation_id and not locked_agent_id:
             set_conversation_lock(conversation_id, assigned_agent["id"])
 
+        # Multi-routing: low confidence (below the user's threshold) => several specialists answer.
+        use_multi = multi_route and not forced_agent_id and top_score < threshold and len(scored_specs) >= 2
+        all_scores = {s["id"]: sc for s, sc in scored_specs}
+
         if dry_run:
-            print(f"[DIFY_DRY_RUN] specialist={assigned_agent['id']} score={top_score:.2f}")
+            print(f"[DIFY_DRY_RUN] specialist={assigned_agent['id']} score={top_score:.2f} multi={use_multi}")
             self._send_json({
                 "status": "dry_run",
                 "assigned_agent": assigned_agent["id"],
                 "assigned_agent_name": assigned_agent["name"],
                 "routing_reason": routing_reason,
                 "decision_engine": decision_engine,
+                "scores": all_scores,
+                "would_multi_route": use_multi,
+                "candidate_agents": [s["id"] for s, _ in scored_specs[:MULTI_ROUTE_COUNT]] if use_multi else [assigned_agent["id"]],
             })
             return
 
-        candidate_results = []
-        primary_result = execute_specialist(assigned_agent, user_prompt, attachments_text, citations, groq_client)
-        candidate_results.append({
-            "label": "Candidate A - Primary",
-            "agent": assigned_agent["name"],
-            "model": primary_result["model"],
-            "answer": primary_result["answer"],
-        })
+        judge_used = False
+        if use_multi:
+            candidates, winner, judge_used = run_multi_route(
+                scored_specs, user_prompt, attachments_text, citations, judge_enabled)
+            how = "Judge picked" if judge_used else "highest score picked"
+            routing_reason = (f"Low confidence ({top_score:.2f} < {threshold:.2f}): "
+                              f"{len(candidates)} specialists ran in parallel, {how} {winner['agent']}")
+        else:
+            t0 = time.perf_counter()
+            primary = execute_specialist(assigned_agent, user_prompt, attachments_text, citations, groq_client)
+            winner = {
+                "agent_id": assigned_agent["id"], "agent": assigned_agent["name"],
+                "model": primary["model"], "answer": primary["answer"], "cost": primary["cost"],
+                "score": top_score, "time_ms": round((time.perf_counter() - t0) * 1000),
+                "is_winner": True, "label": "Candidate A",
+            }
+            candidates = [winner]
 
-        final_answer = primary_result["answer"]
-        source_citation = json.dumps(citations)
-
+        final_answer = winner["answer"]
+        citations_json = json.dumps(citations)
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        total_cost = round(sum(c["cost"] for c in candidates) + (JUDGE_COST if judge_used else 0), 4)
+        saved_pct = max(0, round((1 - total_cost / FRONTIER_COST_ESTIMATE) * 100))  # estimate, see constant
 
         run_record = {
             "id": "run_" + uuid.uuid4().hex[:12],
@@ -658,50 +758,55 @@ class FintackleHandler(BaseHTTPRequestHandler):
             "judgeEnabled": judge_enabled,
             "subtasks": [{
                 "id": "t1",
-                "type": assigned_agent["name"],
+                "type": winner["agent"],
                 "label": user_prompt[:80],
-                "category": assigned_agent["id"],
+                "category": winner["agent_id"],
                 "confidence": top_score,
-                "model": primary_result["model"],
-                "path": "Single" if len(candidate_results) == 1 else "Parallel",
-                "status": "Judged" if len(candidate_results) > 1 else "Done",
-                "cost": primary_result["cost"],
-                "timeMs": 1000,
+                "model": winner["model"],
+                "path": "Parallel" if len(candidates) > 1 else "Single",
+                "status": "Judged" if judge_used else "Done",
+                "cost": total_cost,
+                "timeMs": latency_ms,
                 "output": final_answer,
-                "candidates": candidate_results,
+                "candidates": candidates,
             }],
             "totals": {
-                "cost": round(primary_result["cost"], 4),
-                "timeMs": 1000,
-                "frontierCost": round(primary_result["cost"] * 2.5, 4),
-                "savedPct": 60,
+                "cost": total_cost,
+                "timeMs": latency_ms,
+                "frontierCost": FRONTIER_COST_ESTIMATE,
+                "savedPct": saved_pct,
             },
             "verified_answer": final_answer,
-            "answer_model": primary_result["model"],
-            "usedParallel": len(candidate_results) > 1,
+            "answer_model": winner["model"],
+            "usedParallel": len(candidates) > 1,
             "fallbackUsed": False,
             "latency_ms": latency_ms,
-            "assigned_agent": assigned_agent["id"],
+            "assigned_agent": winner["agent_id"],
             "routing_reason": routing_reason,
             "decision_engine": decision_engine,
-            "source_citation": source_citation,
+            "source_citation": citations_json,
         }
+        try:
+            save_run(run_record)
+        except Exception as e:  # a DB problem must not lose the answer
+            print(f"save_run error: {e}", file=sys.stderr)
 
-        save_run(run_record)
-
-        response_data = {
+        self._send_json({
             "status": "completed",
-            "assigned_agent": assigned_agent["id"],
-            "assigned_agent_name": assigned_agent["name"],
+            "assigned_agent": winner["agent_id"],
+            "assigned_agent_name": winner["agent"],
             "routing_reason": routing_reason,
             "decision_engine": decision_engine,
-            "agent_model": primary_result["model"],
+            "agent_model": winner["model"],
             "source_citation": citations,
             "answer": final_answer,
             "latency_ms": latency_ms,
-        }
-        self._send_json(response_data)
-
+            "multi_routed": len(candidates) > 1,
+            "judge_used": judge_used,
+            "candidates": candidates,
+            "scores": all_scores,
+            "totals": run_record["totals"],
+        })
 
 if __name__ == "__main__":
     init_db()
