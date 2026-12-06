@@ -162,7 +162,43 @@
     updateUserAvatar();
   }
 
+  async function handleGoogleLogin() {
+    const errEl = $('#googleLoginError');
+    const btn = $('#googleLoginBtn');
+    if (errEl) errEl.textContent = '';
+    if (!supabase) {
+      if (errEl) errEl.textContent = 'Google sign-in is not configured yet (missing Supabase keys on the server).';
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: window.location.origin + window.location.pathname,
+          queryParams: { prompt: 'select_account' },
+        },
+      });
+      if (error) throw error;
+      // The browser now redirects to Google; onAuthStateChange runs when it comes back.
+    } catch (err) {
+      console.error('Google sign-in failed:', err);
+      if (errEl) errEl.textContent = (err && err.message) || 'Google sign-in failed. Please try again.';
+      btn.disabled = false;
+    }
+  }
+
+  async function handleSignOut() {
+    try { if (supabase) await supabase.auth.signOut(); } catch (e) { console.warn('Sign out error:', e); }
+    localStorage.removeItem(STORAGE_KEYS.demoSession);
+    currentUser = null;
+    currentConversationId = null;
+    window.location.reload();
+  }
+
   function bindLoginEvents() {
+    const googleBtn = $('#googleLoginBtn');
+    if (googleBtn) googleBtn.addEventListener('click', handleGoogleLogin);
     $('#loginForm').addEventListener('submit', async (e) => {
       e.preventDefault();
       const email = $('#loginEmail').value.trim();
@@ -242,6 +278,8 @@
   }
 
   function bindAppEvents() {
+    const signOutBtn = $('#signOutBtn');
+    if (signOutBtn) signOutBtn.addEventListener('click', handleSignOut);
     $('#newChatBtn').addEventListener('click', newConversation);
     $('#hideHistoryBtn').addEventListener('click', () => {
       $('#sidebar').classList.toggle('collapsed');
@@ -312,7 +350,9 @@
   }
 
   function escapeHtml(s) {
-    return String(s).replace(/[&<>"']/g, c => ({'&': '&', '<': '<', '>': '>', '"': '"', "'": "'"})[c]);
+    return String(s).replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[c]);
   }
 
   function formatTime(date) {
@@ -331,10 +371,16 @@
 
   function updateUserAvatar() {
     if (currentUser) {
-      const name = currentUser.user_metadata?.full_name || currentUser.email?.split('@')[0] || 'User';
-      const initials = name.split(' ').map(n => n[0]).join('').toUpperCase().slice(0, 2);
-      $('#userAvatarBtn').innerHTML = `<span>${escapeHtml(initials)}</span>`;
-      $$('.user-name').forEach(el => el.textContent = escapeHtml(name));
+      const meta = currentUser.user_metadata || {};
+      const name = meta.full_name || meta.name || currentUser.email?.split('@')[0] || 'User';
+      const initials = name.split(' ').filter(Boolean).map(n => n[0]).join('').toUpperCase().slice(0, 2);
+      const photo = meta.avatar_url || meta.picture || '';
+      $('#userAvatarBtn').innerHTML = photo
+        ? `<img src="${escapeHtml(photo)}" alt="" referrerpolicy="no-referrer">`
+        : `<span>${escapeHtml(initials)}</span>`;
+      $$('.user-name').forEach(el => el.textContent = name);
+      const ws = $('.user-workspace');
+      if (ws && currentUser.email) ws.textContent = currentUser.email;
     }
   }
 
@@ -490,6 +536,7 @@
           <div class="message-header">
             <span class="message-role">${isUser ? 'You' : (msg.agent_name || 'Fintackle')}</span>
             <span class="message-time">${time}</span>
+            ${(!isUser && msg.multi_routed) ? `<span class="verified-badge">${(msg.candidates || []).length} agents${msg.judge_used ? ' · judged' : ''}</span>` : ''}
           </div>
           <div class="message-body">${isUser ? escapeHtml(msg.content) : formatMarkdown(msg.content)}</div>
           ${attachmentsHtml}
@@ -515,7 +562,7 @@
       const token = `\u0000KTX${math.length}\u0000`;
       math.push({ tex, display: true, token });
       return token;
-    }).replace(/\$([^$\n]+?)\$/g, (m, tex) => {
+    }).replace(/\\\(([^\n]+?)\\\)/g, (m, tex) => {
       const token = `\u0000KTX${math.length}\u0000`;
       math.push({ tex, display: false, token });
       return token;
@@ -778,8 +825,9 @@
     const hasAttachments = overrideAttachments ? overrideAttachments.length > 0 : attachments.length > 0;
     if (!prompt && !hasAttachments) return;
 
-    const threshold = 0.85;
-    const judgeEnabled = false;
+    const multiRoute = $('#multiRouteToggle') ? $('#multiRouteToggle').checked : true;
+    const threshold = parseFloat(($('#thresholdSelect') || {}).value) || 0.85;
+    const judgeEnabled = multiRoute;
 
     isStreaming = true;
     $('#sendBtn').disabled = true;
@@ -821,7 +869,7 @@
     showTyping(true);
 
     try {
-      const body = { prompt, attachments: attachmentData, decisionEngine, threshold, judgeEnabled, conversation_id: currentConversationId };
+      const body = { prompt, attachments: attachmentData, decisionEngine, threshold, judgeEnabled, multiRoute, conversation_id: currentConversationId };
       if (forcedAgentId) {
         body.forcedAgentId = forcedAgentId;
       }
@@ -851,6 +899,10 @@
         agent_id: data.assigned_agent,
         agent_model: data.agent_model,
         decision_engine: data.decision_engine,
+        routing_reason: data.routing_reason,
+        candidates: data.candidates || [],
+        multi_routed: !!data.multi_routed,
+        judge_used: !!data.judge_used,
         sources: data.source_citation ? Object.entries(data.source_citation).map(([k, v]) => ({ filename: k.split(':')[0], location: k, excerpt: v })) : [],
         created_at: new Date().toISOString(),
       };
@@ -945,10 +997,30 @@
     $('#whyAgent').textContent = data.routing_reason || '—';
     $('#agentModel').textContent = data.agent_model || '—';
     $('#decisionEngine').value = data.decision_engine || 'Drex Max Finance';
-    renderRoutingSVG(agent);
+    renderRoutingSVG(agent, (data.candidates || []).map(c => c.agent_id));
+    renderCandidates(data.candidates || [], data.judge_used);
   }
 
-  function renderRoutingSVG(activeAgent) {
+  function renderCandidates(cands, judgeUsed) {
+    const el = $('#candidatesPanel');
+    if (!el) return;
+    if (!cands || cands.length < 2) {
+      el.innerHTML = '<p class="agent-subtext">One specialist answered. When confidence is below your threshold, several answer in parallel and the best is chosen.</p>';
+      return;
+    }
+    el.innerHTML = cands.map(c => `
+      <div class="candidate-card ${c.is_winner ? 'winner' : ''}">
+        <div class="candidate-top">
+          <span class="candidate-label">${escapeHtml(c.label || '')}</span>
+          ${c.is_winner ? `<span class="candidate-badge">${judgeUsed ? 'Judge pick' : 'Top score'}</span>` : ''}
+        </div>
+        <div class="candidate-name">${escapeHtml(c.agent || '')}</div>
+        <div class="candidate-meta">${escapeHtml(c.agent_id || '')} · ${Math.round((c.score || 0) * 100)}% match · ${Number(c.time_ms) || 0} ms</div>
+      </div>`).join('');
+  }
+
+  function renderRoutingSVG(activeAgent, candidateIds) {
+    candidateIds = candidateIds || [];
     const container = $('#routingSvg');
     const specialists = [
       { id: 'IDX-01', name: 'General Financial Query', short: 'General' },
@@ -982,16 +1054,17 @@
       const y = centerY + radius * Math.sin(angle);
       const color = SPECIALIST_COLORS[spec.id];
       const isActive = spec.id === activeAgent;
+      const isCandidate = !isActive && candidateIds.includes(spec.id);
 
       svg += `
         <line x1="${centerX + centerRadius * Math.cos(angle)}" y1="${centerY + centerRadius * Math.sin(angle)}"
               x2="${x - 22 * Math.cos(angle)}" y2="${y - 22 * Math.sin(angle)}"
-              stroke="${isActive ? color : '#D4DFE3'}"
+              stroke="${(isActive || isCandidate) ? color : '#D4DFE3'}"
               stroke-width="${isActive ? 2 : 1}"
               stroke-dasharray="${isActive ? 'none' : '4,4'}"
               marker-end="${isActive ? 'url(#arrow)' : 'none'}" />
         <g class="routing-node ${isActive ? 'active' : ''}" data-id="${spec.id}">
-          <circle cx="${x}" cy="${y}" r="22" fill="#FFFFFF" stroke="${isActive ? color : '#D4DFE3'}" stroke-width="${isActive ? 3 : 1}"/>
+          <circle cx="${x}" cy="${y}" r="22" fill="#FFFFFF" stroke="${(isActive || isCandidate) ? color : '#D4DFE3'}" stroke-width="${isActive ? 3 : (isCandidate ? 2 : 1)}" ${isCandidate ? 'stroke-dasharray="3,2"' : ''}/>
           <text x="${x}" y="${y - 4}" text-anchor="middle" class="node-label" font-family="IBM Plex Sans, sans-serif" font-size="10" font-weight="${isActive ? '600' : '500'}" fill="${isActive ? color : '#0B1418'}">${escapeHtml(spec.short)}</text>
           <text x="${x}" y="${y + 10}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9" fill="#3E4F56">${escapeHtml(spec.id)}</text>
         </g>
@@ -1016,6 +1089,8 @@
         routing_reason: (lastAssistant && lastAssistant.routing_reason) || 'Locked specialist for this conversation',
         agent_model: (lastAssistant && lastAssistant.agent_model) || '—',
         decision_engine: (lastAssistant && lastAssistant.decision_engine) || 'Drex Max Finance',
+        candidates: (lastAssistant && lastAssistant.candidates) || [],
+        judge_used: !!(lastAssistant && lastAssistant.judge_used),
       });
       $('#decisionEngine').value = (lastAssistant && lastAssistant.decision_engine) || (conv && conv.decision_engine) || 'Drex Max Finance';
     } else {
@@ -1027,6 +1102,7 @@
       $('#agentModel').textContent = '—';
       $('#decisionEngine').value = 'Drex Max Finance';
       renderRoutingSVG(null);
+      renderCandidates([]);
     }
   }
 

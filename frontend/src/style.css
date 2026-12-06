@@ -284,3 +284,77 @@ html, body { height: 100%; font-family: var(--ft-font-sans); background: var(--f
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--ft-hairline); border-radius: 4px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--ft-slate); }
+/* =====================================================================
+   v22 polish: Google sign-in, login backdrop, chat bubbles, candidates
+   (appended; relies on tokens from assets/fintackle-tokens.css)
+   ===================================================================== */
+
+/* ---- Google button + divider ---- */
+.btn-google { background: #FFFFFF; color: var(--ft-carbon); border: 1px solid var(--ft-hairline); padding: 13px 18px; font-size: 15px; font-weight: 600; gap: 12px; box-shadow: 0 1px 2px rgba(11,20,24,.06); }
+.btn-google:hover:not(:disabled) { background: var(--ft-mist); border-color: #B9CBD1; box-shadow: 0 2px 8px rgba(11,20,24,.10); }
+.btn-google:disabled { opacity: .6; cursor: progress; }
+.login-divider { display: flex; align-items: center; gap: 14px; margin: 18px 0; color: var(--ft-slate); font-size: 12px; text-transform: uppercase; letter-spacing: .8px; }
+.login-divider::before, .login-divider::after { content: ""; flex: 1; height: 1px; background: var(--ft-hairline); }
+
+/* ---- Login right panel: soft grid + glow, animated routing graphic ---- */
+.login-right { position: relative; overflow: hidden; background:
+  radial-gradient(900px 420px at 80% -10%, rgba(22,140,112,.28), transparent 60%),
+  radial-gradient(700px 380px at -10% 110%, rgba(163,217,203,.12), transparent 60%),
+  var(--ft-carbon); }
+.login-right::before { content: ""; position: absolute; inset: 0; pointer-events: none;
+  background-image: linear-gradient(var(--ft-dark-hairline) 1px, transparent 1px), linear-gradient(90deg, var(--ft-dark-hairline) 1px, transparent 1px);
+  background-size: 44px 44px; opacity: .35; -webkit-mask-image: radial-gradient(circle at 50% 35%, #000 0, transparent 70%); mask-image: radial-gradient(circle at 50% 35%, #000 0, transparent 70%); }
+.login-graphic, .login-copy { position: relative; z-index: 1; }
+.login-graphic svg circle[r="12"] { animation: ftNodePulse 3.2s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+.login-graphic svg circle[r="12"]:nth-child(2n) { animation-delay: .8s; }
+.login-graphic svg circle[r="12"]:nth-child(3n) { animation-delay: 1.6s; }
+@keyframes ftNodePulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.14); } }
+.login-headline span { color: var(--ft-mint); }
+.login-form-wrap { animation: ftRise .45s ease both; }
+@keyframes ftRise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@media (max-width: 860px) { .login-split { grid-template-columns: 1fr; } .login-right { display: none; } }
+
+/* ---- Inputs and buttons: clearer focus, gentle depth ---- */
+:where(.btn, input, textarea, select):focus-visible { outline: 2px solid var(--ft-jade); outline-offset: 2px; }
+.btn-primary { box-shadow: 0 1px 2px rgba(11,20,24,.15); }
+.btn-primary:hover:not(:disabled) { box-shadow: 0 4px 12px rgba(13,102,82,.28); }
+.btn-signout { justify-content: flex-start; padding: 10px 12px; color: var(--ft-slate); border-radius: var(--ft-radius); }
+.btn-signout:hover { background: #FFFFFF; color: var(--ft-risk); }
+
+/* ---- Avatar photo (Google profile picture) ---- */
+.user-avatar { overflow: hidden; }
+.user-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+/* ---- Chat: bubbles, tables, code ---- */
+.messages-list { background: linear-gradient(180deg, #FFFFFF 0, var(--ft-mist) 100%); }
+.message.user .message-body { background: var(--ft-sovereign); color: #FFFFFF; padding: 10px 14px; border-radius: 14px 14px 4px 14px; box-shadow: 0 1px 2px rgba(11,20,24,.12); }
+.message.assistant .message-body { background: #FFFFFF; border: 1px solid var(--ft-hairline); padding: 12px 16px; border-radius: 4px 14px 14px 14px; box-shadow: 0 1px 3px rgba(11,20,24,.05); }
+.message-avatar { box-shadow: 0 0 0 3px rgba(22,140,112,.14); }
+.message.user .message-avatar { background: var(--ft-carbon); box-shadow: none; }
+.message-body table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 13px; display: block; overflow-x: auto; }
+.message-body td, .message-body th { border: 1px solid var(--ft-hairline); padding: 6px 10px; text-align: left; white-space: nowrap; }
+.message-body tr:nth-child(odd) td { background: var(--ft-mist); }
+.message-body pre { background: var(--ft-carbon); color: var(--ft-mint); padding: 12px 14px; border-radius: 8px; overflow-x: auto; font-family: var(--ft-font-mono); font-size: 12.5px; }
+.message-body code { font-family: var(--ft-font-mono); font-size: 12.5px; }
+.message-body :not(pre) > code { background: var(--ft-mist); padding: 1px 5px; border-radius: 4px; color: var(--ft-vault-aaa); }
+.verified-badge { font-family: var(--ft-font-mono); font-size: 10.5px; letter-spacing: .4px; text-transform: uppercase; padding: 2px 8px; border-radius: 999px; background: #E3F3EE; color: var(--ft-vault-aaa); border: 1px solid #BFE3D8; }
+
+/* ---- Inspector: verification controls, routing graphic, candidates ---- */
+.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; color: var(--ft-carbon); margin-bottom: 10px; }
+.toggle-row input[type="checkbox"] { accent-color: var(--ft-sovereign); width: 16px; height: 16px; }
+.routing-node circle { transition: stroke .2s ease, stroke-width .2s ease; }
+.routing-node.active circle { filter: drop-shadow(0 2px 6px rgba(13,102,82,.35)); }
+.candidates-panel { display: flex; flex-direction: column; gap: 8px; }
+.candidate-card { border: 1px solid var(--ft-hairline); border-radius: var(--ft-radius); padding: 10px 12px; background: #FFFFFF; transition: border-color .15s, box-shadow .15s; }
+.candidate-card.winner { border-color: var(--ft-jade); background: #F1FAF7; box-shadow: 0 0 0 2px rgba(22,140,112,.12); }
+.candidate-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
+.candidate-label { font-family: var(--ft-font-mono); font-size: 11px; color: var(--ft-slate); text-transform: uppercase; letter-spacing: .6px; }
+.candidate-badge { font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--ft-sovereign); color: #FFFFFF; }
+.candidate-name { font-size: 13.5px; font-weight: 600; color: var(--ft-carbon); }
+.candidate-meta { font-family: var(--ft-font-mono); font-size: 11px; color: var(--ft-slate); margin-top: 2px; }
+
+/* ---- Typing indicator dots, scrollbars, motion preference ---- */
+.typing-dot { animation: ftBlink 1.2s ease-in-out infinite; }
+@keyframes ftBlink { 0%,100% { opacity: .25; transform: scale(.85); } 50% { opacity: 1; transform: scale(1.1); } }
+.messages-list, .inspector, .conversations-list { scrollbar-width: thin; scrollbar-color: #B9CBD1 transparent; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
